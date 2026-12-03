@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <external-files-path name="tickets_docs" path="Documents/" />
+    <files-path name="internal_tickets" path="tickets/" />
+    <cache-path name="cache_tickets" path="." />
+</paths>

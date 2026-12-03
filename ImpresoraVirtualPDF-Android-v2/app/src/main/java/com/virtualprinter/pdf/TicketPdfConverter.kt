@@ -1,0 +1,414 @@
+package com.virtualprinter.pdf
+
+import android.content.ContentValues
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.Typeface
+import android.graphics.pdf.PdfDocument
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.charset.Charset
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.ceil
+import kotlin.math.max
+import kotlin.math.min
+
+data class ConversionResult(
+    val pdfFile: File,
+    val formatDetected: String,
+    val savedInDownloads: Boolean
+)
+
+object TicketPdfConverter {
+
+    fun getTicketsDir(context: Context): File {
+        val base = context.getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS)
+            ?: File(context.filesDir, "tickets")
+        val dir = File(base, "TicketsPDF")
+        if (!dir.exists()) dir.mkdirs()
+        return dir
+    }
+
+    fun convertAndSave(context: Context, rawData: ByteArray): ConversionResult {
+        val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val dir = getTicketsDir(context)
+
+        if (Prefs.isSaveRaw(context)) {
+            val rawFile = File(dir, "raw_$ts.bin")
+            FileOutputStream(rawFile).use { it.write(rawData) }
+            copyFileToPublicDownloads(context, rawFile, "application/octet-stream")
+        }
+
+        val pdfFile = File(dir, "ticket_$ts.pdf")
+        val formatDetected: String
+
+        if (isPdfData(rawData)) {
+            FileOutputStream(pdfFile).use { it.write(rawData) }
+            formatDetected = "PDF directo"
+        } else {
+            val rasterBitmap = extractGsV0Bitmaps(rawData)
+            val escStarBitmap = if (rasterBitmap == null) extractEscStarBitmaps(rawData) else null
+
+            val finalBitmap: Bitmap
+            if (rasterBitmap != null) {
+                finalBitmap = rasterBitmap
+                formatDetected = "Imagen raster ESC/POS (GS v 0)"
+            } else if (escStarBitmap != null) {
+                finalBitmap = escStarBitmap
+                formatDetected = "Imagen ESC/POS (ESC *)"
+            } else {
+                val rawText = decodeEscPosText(rawData)
+                formatDetected = if (rawText.contains("^XA") && rawText.contains("^XZ")) {
+                    "Etiqueta ZPL (texto crudo)"
+                } else {
+                    "Texto ESC/POS"
+                }
+                finalBitmap = renderTextToBitmap(rawText)
+            }
+
+            writeBitmapToPdf(
+                bitmap = finalBitmap,
+                outputFile = pdfFile,
+                letterFormat = Prefs.isLetterFormat(context)
+            )
+            finalBitmap.recycle()
+        }
+
+        val savedPublic = copyFileToPublicDownloads(context, pdfFile, "application/pdf")
+        return ConversionResult(pdfFile, formatDetected, savedPublic)
+    }
+
+    private fun isPdfData(data: ByteArray): Boolean {
+        return data.size >= 4 &&
+            data[0] == 0x25.toByte() && // %
+            data[1] == 0x50.toByte() && // P
+            data[2] == 0x44.toByte() && // D
+            data[3] == 0x46.toByte()    // F
+    }
+
+    /**
+     * Decodifica imagenes raster ESC/POS: GS v 0 m xL xH yL yH d1...dk
+     */
+    private fun extractGsV0Bitmaps(data: ByteArray): Bitmap? {
+        val blocks = mutableListOf<Bitmap>()
+        var i = 0
+        val n = data.size
+
+        while (i + 8 <= n) {
+            if (data[i] == 0x1D.toByte() &&
+                data[i + 1] == 0x76.toByte() &&
+                data[i + 2] == 0x30.toByte()
+            ) {
+                val xL = data[i + 4].toInt() and 0xFF
+                val xH = data[i + 5].toInt() and 0xFF
+                val yL = data[i + 6].toInt() and 0xFF
+                val yH = data[i + 7].toInt() and 0xFF
+
+                val widthBytes = xL + (xH shl 8)
+                val height = yL + (yH shl 8)
+                val start = i + 8
+                val totalBytes = widthBytes * height
+
+                if (widthBytes > 0 && height > 0 && start + totalBytes <= n) {
+                    val widthPx = widthBytes * 8
+                    val pixels = IntArray(widthPx * height)
+                    var offset = start
+                    for (y in 0 until height) {
+                        val rowStart = y * widthPx
+                        for (xb in 0 until widthBytes) {
+                            val b = data[offset++].toInt() and 0xFF
+                            val pxBase = rowStart + xb * 8
+                            for (bit in 0 until 8) {
+                                val isBlack = ((b shr (7 - bit)) and 1) == 1
+                                pixels[pxBase + bit] = if (isBlack) Color.BLACK else Color.WHITE
+                            }
+                        }
+                    }
+                    val bmp = Bitmap.createBitmap(widthPx, height, Bitmap.Config.ARGB_8888)
+                    bmp.setPixels(pixels, 0, widthPx, 0, 0, widthPx, height)
+                    blocks.add(bmp)
+                    i = start + totalBytes
+                    continue
+                }
+            }
+            i++
+        }
+
+        if (blocks.isEmpty()) return null
+        return stitchBitmapsVertically(blocks)
+    }
+
+    /**
+     * Decodifica imagenes por bandas ESC * m nL nH d1...dk (modos 0, 1, 32, 33)
+     */
+    private fun extractEscStarBitmaps(data: ByteArray): Bitmap? {
+        val stripes = mutableListOf<Bitmap>()
+        var i = 0
+        val n = data.size
+
+        while (i + 5 <= n) {
+            if (data[i] == 0x1B.toByte() && data[i + 1] == 0x2A.toByte()) {
+                val mode = data[i + 2].toInt() and 0xFF
+                val nL = data[i + 3].toInt() and 0xFF
+                val nH = data[i + 4].toInt() and 0xFF
+                val columns = nL + (nH shl 8)
+                val bytesPerCol = when (mode) {
+                    0, 1 -> 1
+                    32, 33 -> 3
+                    else -> 0
+                }
+                val start = i + 5
+                val dataLen = columns * bytesPerCol
+
+                if (bytesPerCol > 0 && columns > 0 && start + dataLen <= n) {
+                    val height = bytesPerCol * 8
+                    val pixels = IntArray(columns * height) { Color.WHITE }
+                    for (x in 0 until columns) {
+                        val colOffset = start + x * bytesPerCol
+                        for (k in 0 until bytesPerCol) {
+                            val b = data[colOffset + k].toInt() and 0xFF
+                            for (bit in 0 until 8) {
+                                val y = k * 8 + bit
+                                val isBlack = ((b shr (7 - bit)) and 1) == 1
+                                if (isBlack) {
+                                    pixels[y * columns + x] = Color.BLACK
+                                }
+                            }
+                        }
+                    }
+                    val bmp = Bitmap.createBitmap(columns, height, Bitmap.Config.ARGB_8888)
+                    bmp.setPixels(pixels, 0, columns, 0, 0, columns, height)
+                    stripes.add(bmp)
+                    i = start + dataLen
+                    continue
+                }
+            }
+            i++
+        }
+
+        if (stripes.isEmpty()) return null
+        return stitchBitmapsVertically(stripes)
+    }
+
+    private fun stitchBitmapsVertically(bitmaps: List<Bitmap>): Bitmap {
+        val margin = 24
+        val maxW = bitmaps.maxOf { it.width }
+        val totalH = bitmaps.sumOf { it.height }
+        val combined = Bitmap.createBitmap(maxW + margin * 2, totalH + margin * 2, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(combined)
+        canvas.drawColor(Color.WHITE)
+
+        var y = margin.toFloat()
+        for (bmp in bitmaps) {
+            val x = ((combined.width - bmp.width) / 2f)
+            canvas.drawBitmap(bmp, x, y, null)
+            y += bmp.height
+            bmp.recycle()
+        }
+        return combined
+    }
+
+    private fun decodeEscPosText(data: ByteArray): String {
+        val out = ByteArrayOutputStream()
+        var i = 0
+        val n = data.size
+        while (i < n) {
+            val b = data[i].toInt() and 0xFF
+            when (b) {
+                0x1B -> { // ESC
+                    if (i + 1 < n) {
+                        val cmd = data[i + 1].toInt() and 0xFF
+                        i += when (cmd) {
+                            0x40 -> 2 // ESC @ init
+                            0x21, 0x2D, 0x33, 0x45, 0x47, 0x4D, 0x52, 0x61, 0x64, 0x74 -> 3
+                            0x70 -> 5 // cash drawer
+                            else -> 2
+                        }
+                    } else {
+                        i++
+                    }
+                }
+                0x1D -> { // GS
+                    if (i + 1 < n) {
+                        val cmd = data[i + 1].toInt() and 0xFF
+                        i += when (cmd) {
+                            0x21, 0x42, 0x48, 0x66, 0x68, 0x77 -> 3
+                            0x56 -> { // cut paper
+                                if (i + 2 < n && ((data[i + 2].toInt() and 0xFF) == 65 || (data[i + 2].toInt() and 0xFF) == 66)) 4 else 3
+                            }
+                            0x6B -> { // GS k barcode: skip safely
+                                if (i + 3 < n) {
+                                    val m = data[i + 2].toInt() and 0xFF
+                                    if (m >= 65) {
+                                        val len = data[i + 3].toInt() and 0xFF
+                                        4 + len
+                                    } else {
+                                        var j = i + 3
+                                        while (j < n && data[j] != 0.toByte()) j++
+                                        (j - i) + 1
+                                    }
+                                } else 2
+                            }
+                            else -> 2
+                        }
+                    } else {
+                        i++
+                    }
+                }
+                0x0A, 0x0D, 0x09 -> {
+                    out.write(b)
+                    i++
+                }
+                else -> {
+                    if (b >= 0x20) out.write(b)
+                    i++
+                }
+            }
+        }
+
+        val cleanBytes = out.toByteArray()
+        val utf8 = String(cleanBytes, Charsets.UTF_8)
+        val decoded = if (utf8.contains('\uFFFD')) {
+            String(cleanBytes, Charset.forName("ISO-8859-1"))
+        } else {
+            utf8
+        }
+        return decoded.replace("\r\n", "\n").replace("\r", "\n").trimEnd()
+    }
+
+    private fun renderTextToBitmap(text: String): Bitmap {
+        val rawLines = if (text.isBlank()) listOf("(Ticket vacio o formato binario)") else text.split("\n")
+        val maxCharsPerLine = 48
+        val wrappedLines = mutableListOf<String>()
+        for (line in rawLines) {
+            if (line.length <= maxCharsPerLine) {
+                wrappedLines.add(line)
+            } else {
+                var idx = 0
+                while (idx < line.length) {
+                    wrappedLines.add(line.substring(idx, min(idx + maxCharsPerLine, line.length)))
+                    idx += maxCharsPerLine
+                }
+            }
+        }
+
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.BLACK
+            typeface = Typeface.MONOSPACE
+            textSize = 24f
+        }
+
+        val margin = 36
+        val lineHeight = 32
+        val width = 760
+        val height = max(260, margin * 2 + wrappedLines.size * lineHeight + 20)
+
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        canvas.drawColor(Color.WHITE)
+
+        var y = margin + 24f
+        for (line in wrappedLines) {
+            canvas.drawText(line, margin.toFloat(), y, paint)
+            y += lineHeight
+        }
+        return bitmap
+    }
+
+    private fun writeBitmapToPdf(bitmap: Bitmap, outputFile: File, letterFormat: Boolean) {
+        val pdfDocument = PdfDocument()
+        val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+
+        if (letterFormat) {
+            // Hoja Carta: 612 x 792 pt (8.5 x 11 pulgadas a 72 DPI)
+            val pageW = 612
+            val pageH = 792
+            val marginX = 48
+            val marginY = 36
+            val usableH = pageH - marginY * 2
+
+            val targetW = min(340f, (pageW - marginX * 2).toFloat())
+            val scale = targetW / bitmap.width.toFloat()
+            val scaledTotalH = bitmap.height * scale
+            val totalPages = max(1, ceil(scaledTotalH / usableH).toInt())
+
+            val srcSliceHeightPx = (usableH / scale).toInt().coerceAtLeast(1)
+
+            for (p in 0 until totalPages) {
+                val srcTop = p * srcSliceHeightPx
+                if (srcTop >= bitmap.height) break
+                val srcBottom = min(bitmap.height, srcTop + srcSliceHeightPx)
+                val sliceH = srcBottom - srcTop
+
+                val destW = targetW.toInt()
+                val destH = (sliceH * scale).toInt()
+                val destLeft = (pageW - destW) / 2
+                val destTop = marginY
+
+                val pageInfo = PdfDocument.PageInfo.Builder(pageW, pageH, p + 1).create()
+                val page = pdfDocument.startPage(pageInfo)
+                page.canvas.drawColor(Color.WHITE)
+                val srcRect = Rect(0, srcTop, bitmap.width, srcBottom)
+                val dstRect = Rect(destLeft, destTop, destLeft + destW, destTop + destH)
+                page.canvas.drawBitmap(bitmap, srcRect, dstRect, paint)
+                pdfDocument.finishPage(page)
+            }
+        } else {
+            // Tamano ticket 80mm (~226 pt de ancho) en una sola hoja continua
+            val pageW = 226
+            val scale = pageW.toFloat() / bitmap.width.toFloat()
+            val pageH = max(160, (bitmap.height * scale).toInt())
+            val pageInfo = PdfDocument.PageInfo.Builder(pageW, pageH, 1).create()
+            val page = pdfDocument.startPage(pageInfo)
+            page.canvas.drawColor(Color.WHITE)
+            val dstRect = Rect(0, 0, pageW, pageH)
+            page.canvas.drawBitmap(bitmap, null, dstRect, paint)
+            pdfDocument.finishPage(page)
+        }
+
+        FileOutputStream(outputFile).use { fos ->
+            pdfDocument.writeTo(fos)
+        }
+        pdfDocument.close()
+    }
+
+    private fun copyFileToPublicDownloads(context: Context, sourceFile: File, mimeType: String): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, sourceFile.name)
+                    put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                    put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/TicketsPDF")
+                }
+                val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                if (uri != null) {
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        sourceFile.inputStream().use { input -> input.copyTo(out) }
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                val targetDir = File(downloadsDir, "TicketsPDF")
+                if (!targetDir.exists()) targetDir.mkdirs()
+                val target = File(targetDir, sourceFile.name)
+                sourceFile.copyTo(target, overwrite = true)
+                true
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+}
