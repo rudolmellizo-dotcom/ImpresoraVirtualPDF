@@ -107,7 +107,6 @@ class PrinterForegroundService : Service() {
                     start()
                 }
             } catch (_: Exception) {
-                // Si algun puerto ya esta ocupado, seguimos con los demas
             }
         }
 
@@ -123,7 +122,7 @@ class PrinterForegroundService : Service() {
     private fun handleClient(socket: Socket, port: Int) {
         socket.use { client ->
             try {
-                client.soTimeout = 2500
+                client.soTimeout = 4000
                 val input = client.getInputStream()
                 val output = client.getOutputStream()
                 val buffer = ByteArray(4096)
@@ -150,27 +149,28 @@ class PrinterForegroundService : Service() {
                         output.flush()
                         handshakeHandled = true
                         val text = String(chunk, Charsets.ISO_8859_1)
-                        if (text.contains("^XA") || text.contains("! 0 ")) {
+                        if (containsPrintPayload(chunk, text)) {
                             printData.write(chunk)
+                            client.soTimeout = 1500
+                        } else {
+                            client.soTimeout = if (printData.size() > 0) 1500 else 10000
                         }
-                        client.soTimeout = 3000
                     } else {
                         printData.write(chunk)
-                        client.soTimeout = 1200
+                        client.soTimeout = 1500
                     }
                 }
 
-                val payload = if (printData.size() > 0) printData.toByteArray() else allData.toByteArray()
-                if (payload.isEmpty()) {
-                    updateLiveStatus("Puerto $port: prueba de conexion (0 bytes)")
+                if (printData.size() == 0) {
+                    if (handshakeHandled) {
+                        updateLiveStatus("Puerto $port: estado OK enviado (${allData.size()} B)")
+                    } else if (allData.size() == 0) {
+                        updateLiveStatus("Puerto $port: prueba de conexion (0 bytes)")
+                    }
                     return
                 }
 
-                if (handshakeHandled && printData.size() == 0) {
-                    updateLiveStatus("Puerto $port: consulta de estado respondida (${payload.size} B)")
-                    return
-                }
-
+                val payload = printData.toByteArray()
                 val result = TicketPdfConverter.convertAndSave(applicationContext, payload)
                 val msg = "Puerto $port -> ${result.pdfFile.name} (${result.formatDetected})"
                 updateLiveStatus(msg)
@@ -188,7 +188,50 @@ class PrinterForegroundService : Service() {
         }
     }
 
+    private fun containsPrintPayload(chunk: ByteArray, text: String): Boolean {
+        if (text.contains("^XA") || text.contains("! 0 ") || text.contains("SIZE ") || text.contains("BITMAP ")) {
+            return true
+        }
+        return chunk.size > 64 && !text.contains("getvar", ignoreCase = true)
+    }
+
     private fun buildHandshakeReply(chunk: ByteArray): ByteArray? {
+        val text = String(chunk, Charsets.ISO_8859_1)
+
+        // Zebra ZPL Host Status (~HS o DLE+HS 0x10 0x48 0x53 usado por Zebra SDK)
+        if (text.contains("~HS", ignoreCase = true) ||
+            text.contains("\u0010HS", ignoreCase = true) ||
+            (chunk.size <= 8 && text.trim().equals("HS", ignoreCase = true))
+        ) {
+            val hs = "\u0002030,0,0,0800,000,0,0,0,000,0,0,0\u0003\r\n" +
+                "\u0002001,0,0,0,0,2,6,0,00000000,1,000\u0003\r\n" +
+                "\u00021234,0\u0003\r\n"
+            return hs.toByteArray(Charsets.US_ASCII)
+        }
+
+        // Zebra ZPL Host Identification (~HI o DLE+HI)
+        if (text.contains("~HI", ignoreCase = true) || text.contains("\u0010HI", ignoreCase = true)) {
+            return "\u0002ZQ520-203dpi,V84.20.21Z,8,8192KB\u0003\r\n".toByteArray(Charsets.US_ASCII)
+        }
+
+        // Zebra SGD getvar
+        if (text.contains("getvar", ignoreCase = true)) {
+            val resp = when {
+                text.contains("appl.name", ignoreCase = true) -> "\"V84.20.21Z\"\r\n"
+                text.contains("device.languages", ignoreCase = true) -> "\"zpl\"\r\n"
+                text.contains("device.friendly_name", ignoreCase = true) -> "\"Urovo N400\"\r\n"
+                text.contains("device.pnp_option", ignoreCase = true) -> "\"zpl\"\r\n"
+                text.contains("ezpl.media_type", ignoreCase = true) -> "\"mark\"\r\n"
+                text.contains("ezpl.print_width", ignoreCase = true) -> "\"800\"\r\n"
+                text.contains("zpl.label_length", ignoreCase = true) -> "\"800\"\r\n"
+                text.contains("head.latch", ignoreCase = true) -> "\"closed\"\r\n"
+                text.contains("media.status", ignoreCase = true) -> "\"ok\"\r\n"
+                else -> "\"ok\"\r\n"
+            }
+            return resp.toByteArray(Charsets.US_ASCII)
+        }
+
+        // Consultas binarias cortas (ESC/POS, TSPL, CPCL)
         if (chunk.size <= 16) {
             for (i in 0 until chunk.size - 1) {
                 val b0 = chunk[i].toInt() and 0xFF
@@ -196,28 +239,13 @@ class PrinterForegroundService : Service() {
                 if ((b0 == 0x10 && b1 == 0x04) || (b0 == 0x1D && b1 == 0x72)) {
                     return byteArrayOf(0x16)
                 }
+                if (b0 == 0x1B && b1 == 0x68) {
+                    return byteArrayOf(0x00)
+                }
+                if (i + 2 < chunk.size && b0 == 0x1B && b1 == 0x21 && (chunk[i + 2].toInt() and 0xFF) == 0x3F) {
+                    return byteArrayOf(0x00)
+                }
             }
-        }
-        val text = String(chunk, Charsets.ISO_8859_1)
-        if (text.contains("getvar", ignoreCase = true)) {
-            val resp = when {
-                text.contains("appl.name", ignoreCase = true) -> "\"V84.20.21Z\"\r\n"
-                text.contains("device.languages", ignoreCase = true) -> "\"zpl\"\r\n"
-                text.contains("device.friendly_name", ignoreCase = true) -> "\"ImpresoraVirtual\"\r\n"
-                text.contains("device.pnp_option", ignoreCase = true) -> "\"zpl\"\r\n"
-                text.contains("ezpl.media_type", ignoreCase = true) -> "\"mark\"\r\n"
-                else -> "\"ok\"\r\n"
-            }
-            return resp.toByteArray(Charsets.US_ASCII)
-        }
-        if (text.contains("~HI")) {
-            return "\u0002ZQ520-203dpi,V84.20.21Z,8,8192KB\u0003\r\n".toByteArray(Charsets.US_ASCII)
-        }
-        if (text.contains("~HS")) {
-            val hs = "\u0002030,0,0,1245,000,0,0,0,000,0,0,0\u0003\r\n" +
-                "\u0002001,0,0,0,1,2,6,0,00000000,1,000\u0003\r\n" +
-                "\u00021234,0\u0003\r\n"
-            return hs.toByteArray(Charsets.US_ASCII)
         }
         return null
     }
