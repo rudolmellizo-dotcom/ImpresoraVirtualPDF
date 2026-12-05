@@ -53,12 +53,12 @@ object TicketPdfConverter {
 
         val pdfFile = File(dir, "ticket_$ts.pdf")
         val formatDetected: String
-        val zplBlock = extractZplBlock(rawData)
+        val zplText = extractZplBlock(rawData)
 
         if (isPdfData(rawData)) {
             FileOutputStream(pdfFile).use { it.write(rawData) }
             formatDetected = "PDF directo"
-        } else if (zplBlock != null && convertZplViaLabelary(zplBlock, pdfFile)) {
+        } else if (zplText != null && convertZplViaLabelary(zplText, pdfFile)) {
             formatDetected = "Etiqueta ZPL a PDF"
         } else {
             val rasterBitmap = extractGsV0Bitmaps(rawData)
@@ -73,7 +73,7 @@ object TicketPdfConverter {
                 formatDetected = "Imagen ESC/POS (ESC *)"
             } else {
                 val rawText = decodeEscPosText(rawData)
-                formatDetected = if (zplBlock != null) {
+                formatDetected = if (zplText != null) {
                     "Etiqueta ZPL (sin conexion)"
                 } else {
                     "Texto ESC/POS"
@@ -93,42 +93,69 @@ object TicketPdfConverter {
         return ConversionResult(pdfFile, formatDetected, savedPublic)
     }
 
-    private fun extractZplBlock(data: ByteArray): ByteArray? {
+    private fun extractZplBlock(data: ByteArray): String? {
         val text = String(data, Charsets.ISO_8859_1)
         val start = text.indexOf("^XA")
         val end = text.lastIndexOf("^XZ")
         if (start != -1 && end != -1 && end > start) {
-            return text.substring(start, end + 3).toByteArray(Charsets.UTF_8)
+            return text.substring(start, end + 3)
         }
         return null
     }
 
-    private fun convertZplViaLabelary(zplData: ByteArray, outputFile: File): Boolean {
-        return try {
-            val url = URL("https://api.labelary.com/v1/printers/8dpmm/labels/4x6/0/")
-            val conn = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                doOutput = true
-                connectTimeout = 8000
-                readTimeout = 12000
-                setRequestProperty("Accept", "application/pdf")
-                setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
-            }
-            conn.outputStream.use { it.write(zplData) }
-            if (conn.responseCode == 200) {
-                val bytes = conn.inputStream.use { it.readBytes() }
-                conn.disconnect()
-                if (isPdfData(bytes)) {
-                    FileOutputStream(outputFile).use { it.write(bytes) }
-                    return true
-                }
-            } else {
-                conn.disconnect()
-            }
-            false
-        } catch (_: Exception) {
-            false
+    private fun detectZplInches(zplText: String): Pair<String, String> {
+        val pwDots = Regex("\\^PW(\\d+)").find(zplText)?.groupValues?.get(1)?.toIntOrNull()
+        val llDots = Regex("\\^LL(\\d+)").find(zplText)?.groupValues?.get(1)?.toIntOrNull()
+
+        val widthIn = if (pwDots != null && pwDots in 200..1600) {
+            (pwDots / 203.0).coerceIn(2.0, 6.0)
+        } else {
+            4.0
         }
+        val heightIn = if (llDots != null && llDots in 200..2400) {
+            (llDots / 203.0).coerceIn(2.0, 10.0)
+        } else {
+            4.0
+        }
+        return Pair(
+            String.format(Locale.US, "%.2f", widthIn),
+            String.format(Locale.US, "%.2f", heightIn)
+        )
+    }
+
+    private fun convertZplViaLabelary(zplText: String, outputFile: File): Boolean {
+        val (wStr, hStr) = detectZplInches(zplText)
+        val zplBytes = zplText.toByteArray(Charsets.UTF_8)
+        val endpoints = listOf(
+            "https://api.labelary.com/v1/printers/8dpmm/labels/${wStr}x${hStr}/",
+            "https://api.labelary.com/v1/printers/8dpmm/labels/${wStr}x${hStr}/0/"
+        )
+        for (endpoint in endpoints) {
+            try {
+                val url = URL(endpoint)
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    doOutput = true
+                    connectTimeout = 8000
+                    readTimeout = 15000
+                    setRequestProperty("Accept", "application/pdf")
+                    setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+                }
+                conn.outputStream.use { it.write(zplBytes) }
+                if (conn.responseCode == 200) {
+                    val bytes = conn.inputStream.use { it.readBytes() }
+                    conn.disconnect()
+                    if (isPdfData(bytes)) {
+                        FileOutputStream(outputFile).use { it.write(bytes) }
+                        return true
+                    }
+                } else {
+                    conn.disconnect()
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return false
     }
 
     private fun isPdfData(data: ByteArray): Boolean {
