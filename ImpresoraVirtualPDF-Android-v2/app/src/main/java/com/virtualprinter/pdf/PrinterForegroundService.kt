@@ -16,6 +16,7 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 
 class PrinterForegroundService : Service() {
@@ -32,14 +33,15 @@ class PrinterForegroundService : Service() {
         private const val CHANNEL_TICKETS = "virtual_printer_tickets"
         private const val NOTIF_SERVICE_ID = 1001
 
+        private val PORTS_TO_LISTEN = listOf(6101, 9100, 9101, 9102, 6100, 6102, 4000, 8000, 8080, 9200)
+
         @Volatile
         var isRunning: Boolean = false
             private set
     }
 
     private val runningFlag = AtomicBoolean(false)
-    private var serverSocket: ServerSocket? = null
-    private var serverThread: Thread? = null
+    private val serverSockets = CopyOnWriteArrayList<ServerSocket>()
     private var ticketNotifCounter = 2000
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -57,8 +59,7 @@ class PrinterForegroundService : Service() {
         }
 
         if (!runningFlag.get()) {
-            val port = Prefs.getPort(this)
-            val notification = buildServiceNotification(port)
+            val notification = buildServiceNotification("Iniciando puertos de impresora virtual...")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(
                     NOTIF_SERVICE_ID,
@@ -68,7 +69,7 @@ class PrinterForegroundService : Service() {
             } else {
                 startForeground(NOTIF_SERVICE_ID, notification)
             }
-            startServer(port)
+            Thread { startServers() }.start()
         }
         return START_STICKY
     }
@@ -78,46 +79,59 @@ class PrinterForegroundService : Service() {
         super.onDestroy()
     }
 
-    private fun startServer(port: Int) {
+    private fun startServers() {
         runningFlag.set(true)
         isRunning = true
-        notifyUiStatus("Impresora Virtual activa en puerto $port")
+        val openedPorts = mutableListOf<Int>()
+        val targetPorts = (listOf(Prefs.getPort(this)) + PORTS_TO_LISTEN).distinct()
 
-        serverThread = Thread {
+        for (port in targetPorts) {
             try {
                 val ss = ServerSocket()
                 ss.reuseAddress = true
                 ss.bind(InetSocketAddress("0.0.0.0", port))
-                serverSocket = ss
+                serverSockets.add(ss)
+                openedPorts.add(port)
 
-                while (runningFlag.get()) {
-                    try {
-                        val client = ss.accept()
-                        Thread { handleClient(client) }.start()
-                    } catch (_: Exception) {
-                        if (!runningFlag.get()) break
+                Thread {
+                    while (runningFlag.get()) {
+                        try {
+                            val client = ss.accept()
+                            Thread { handleClient(client, port) }.start()
+                        } catch (_: Exception) {
+                            if (!runningFlag.get()) break
+                        }
                     }
+                }.apply {
+                    name = "VirtualPrinterPort-$port"
+                    start()
                 }
-            } catch (e: Exception) {
-                notifyUiStatus("Error abriendo puerto $port: ${e.message}")
-            } finally {
-                isRunning = false
-                runningFlag.set(false)
-                notifyUiStatus("Servicio detenido")
+            } catch (_: Exception) {
+                // Si algun puerto ya esta ocupado, seguimos con los demas
             }
-        }.apply {
-            name = "VirtualPrinterServerThread"
-            start()
+        }
+
+        if (openedPorts.isEmpty()) {
+            isRunning = false
+            runningFlag.set(false)
+            updateLiveStatus("Error: no se pudo abrir ningun puerto")
+        } else {
+            updateLiveStatus("Escuchando puertos: ${openedPorts.joinToString(", ")}")
         }
     }
 
-    private fun handleClient(socket: Socket) {
+    private fun handleClient(socket: Socket, port: Int) {
         socket.use { client ->
             try {
-                client.soTimeout = 2000
+                client.soTimeout = 2500
                 val input = client.getInputStream()
+                val output = client.getOutputStream()
                 val buffer = ByteArray(4096)
-                val out = ByteArrayOutputStream()
+                val allData = ByteArrayOutputStream()
+                val printData = ByteArrayOutputStream()
+                var handshakeHandled = false
+
+                updateLiveStatus("Conexion recibida en puerto $port...")
 
                 while (true) {
                     val bytesRead = try {
@@ -126,18 +140,40 @@ class PrinterForegroundService : Service() {
                         break
                     }
                     if (bytesRead <= 0) break
-                    out.write(buffer, 0, bytesRead)
-                    client.soTimeout = 1000
+
+                    val chunk = buffer.copyOf(bytesRead)
+                    allData.write(chunk)
+
+                    val reply = buildHandshakeReply(chunk)
+                    if (reply != null) {
+                        output.write(reply)
+                        output.flush()
+                        handshakeHandled = true
+                        val text = String(chunk, Charsets.ISO_8859_1)
+                        if (text.contains("^XA") || text.contains("! 0 ")) {
+                            printData.write(chunk)
+                        }
+                        client.soTimeout = 3000
+                    } else {
+                        printData.write(chunk)
+                        client.soTimeout = 1200
+                    }
                 }
 
-                val data = out.toByteArray()
-                if (data.isEmpty()) {
-                    notifyUiStatus("Prueba de conexion recibida (0 bytes)")
+                val payload = if (printData.size() > 0) printData.toByteArray() else allData.toByteArray()
+                if (payload.isEmpty()) {
+                    updateLiveStatus("Puerto $port: prueba de conexion (0 bytes)")
                     return
                 }
 
-                val result = TicketPdfConverter.convertAndSave(applicationContext, data)
-                val msg = "Ticket guardado: ${result.pdfFile.name} (${result.formatDetected})"
+                if (handshakeHandled && printData.size() == 0) {
+                    updateLiveStatus("Puerto $port: consulta de estado respondida (${payload.size} B)")
+                    return
+                }
+
+                val result = TicketPdfConverter.convertAndSave(applicationContext, payload)
+                val msg = "Puerto $port -> ${result.pdfFile.name} (${result.formatDetected})"
+                updateLiveStatus(msg)
                 showTicketReadyNotification(result.pdfFile.name, result.pdfFile.absolutePath)
 
                 val intent = Intent(BROADCAST_NEW_TICKET).apply {
@@ -147,20 +183,64 @@ class PrinterForegroundService : Service() {
                 }
                 sendBroadcast(intent)
             } catch (e: Exception) {
-                notifyUiStatus("Error procesando ticket: ${e.message}")
+                updateLiveStatus("Error en puerto $port: ${e.message}")
             }
         }
+    }
+
+    private fun buildHandshakeReply(chunk: ByteArray): ByteArray? {
+        if (chunk.size <= 16) {
+            for (i in 0 until chunk.size - 1) {
+                val b0 = chunk[i].toInt() and 0xFF
+                val b1 = chunk[i + 1].toInt() and 0xFF
+                if ((b0 == 0x10 && b1 == 0x04) || (b0 == 0x1D && b1 == 0x72)) {
+                    return byteArrayOf(0x16)
+                }
+            }
+        }
+        val text = String(chunk, Charsets.ISO_8859_1)
+        if (text.contains("getvar", ignoreCase = true)) {
+            val resp = when {
+                text.contains("appl.name", ignoreCase = true) -> "\"V84.20.21Z\"\r\n"
+                text.contains("device.languages", ignoreCase = true) -> "\"zpl\"\r\n"
+                text.contains("device.friendly_name", ignoreCase = true) -> "\"ImpresoraVirtual\"\r\n"
+                text.contains("device.pnp_option", ignoreCase = true) -> "\"zpl\"\r\n"
+                text.contains("ezpl.media_type", ignoreCase = true) -> "\"mark\"\r\n"
+                else -> "\"ok\"\r\n"
+            }
+            return resp.toByteArray(Charsets.US_ASCII)
+        }
+        if (text.contains("~HI")) {
+            return "\u0002ZQ520-203dpi,V84.20.21Z,8,8192KB\u0003\r\n".toByteArray(Charsets.US_ASCII)
+        }
+        if (text.contains("~HS")) {
+            val hs = "\u0002030,0,0,1245,000,0,0,0,000,0,0,0\u0003\r\n" +
+                "\u0002001,0,0,0,1,2,6,0,00000000,1,000\u0003\r\n" +
+                "\u00021234,0\u0003\r\n"
+            return hs.toByteArray(Charsets.US_ASCII)
+        }
+        return null
     }
 
     private fun stopServer() {
         runningFlag.set(false)
         isRunning = false
-        try {
-            serverSocket?.close()
-        } catch (_: Exception) {
+        for (ss in serverSockets) {
+            try {
+                ss.close()
+            } catch (_: Exception) {
+            }
         }
-        serverSocket = null
+        serverSockets.clear()
         notifyUiStatus("Impresora Virtual detenida")
+    }
+
+    private fun updateLiveStatus(message: String) {
+        notifyUiStatus(message)
+        if (isRunning) {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(NOTIF_SERVICE_ID, buildServiceNotification(message))
+        }
     }
 
     private fun notifyUiStatus(message: String) {
@@ -189,7 +269,7 @@ class PrinterForegroundService : Service() {
         }
     }
 
-    private fun buildServiceNotification(port: Int): Notification {
+    private fun buildServiceNotification(statusText: String): Notification {
         val openIntent = Intent(this, MainActivity::class.java)
         val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         val openPi = PendingIntent.getActivity(this, 0, openIntent, pendingFlags)
@@ -201,7 +281,8 @@ class PrinterForegroundService : Service() {
 
         return NotificationCompat.Builder(this, CHANNEL_SERVICE)
             .setContentTitle("Impresora Virtual PDF activa")
-            .setContentText("Escuchando en IP 127.0.0.1 : $port")
+            .setContentText(statusText)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(statusText))
             .setSmallIcon(android.R.drawable.ic_menu_save)
             .setOngoing(true)
             .setContentIntent(openPi)
