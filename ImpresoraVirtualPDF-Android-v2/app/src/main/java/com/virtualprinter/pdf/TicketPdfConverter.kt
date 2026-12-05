@@ -58,8 +58,24 @@ object TicketPdfConverter {
         if (isPdfData(rawData)) {
             FileOutputStream(pdfFile).use { it.write(rawData) }
             formatDetected = "PDF directo"
-        } else if (zplText != null && convertZplViaLabelary(zplText, pdfFile)) {
-            formatDetected = "Etiqueta ZPL a PDF"
+        } else if (zplText != null) {
+            val gfaBitmaps = extractZplGfaBitmaps(zplText)
+            if (gfaBitmaps.isNotEmpty()) {
+                writeLabelBitmapsToPdf(
+                    bitmaps = gfaBitmaps,
+                    outputFile = pdfFile,
+                    letterFormat = Prefs.isLetterFormat(context)
+                )
+                gfaBitmaps.forEach { it.recycle() }
+                formatDetected = "Etiqueta ZPL grafica (${gfaBitmaps.size})"
+            } else if (convertZplViaLabelary(zplText, pdfFile)) {
+                formatDetected = "Etiqueta ZPL a PDF"
+            } else {
+                val bmp = renderTextToBitmap(zplText)
+                writeBitmapToPdf(bmp, pdfFile, Prefs.isLetterFormat(context))
+                bmp.recycle()
+                formatDetected = "Etiqueta ZPL (sin conexion)"
+            }
         } else {
             val rasterBitmap = extractGsV0Bitmaps(rawData)
             val escStarBitmap = if (rasterBitmap == null) extractEscStarBitmaps(rawData) else null
@@ -73,11 +89,7 @@ object TicketPdfConverter {
                 formatDetected = "Imagen ESC/POS (ESC *)"
             } else {
                 val rawText = decodeEscPosText(rawData)
-                formatDetected = if (zplText != null) {
-                    "Etiqueta ZPL (sin conexion)"
-                } else {
-                    "Texto ESC/POS"
-                }
+                formatDetected = "Texto ESC/POS"
                 finalBitmap = renderTextToBitmap(rawText)
             }
 
@@ -93,14 +105,173 @@ object TicketPdfConverter {
         return ConversionResult(pdfFile, formatDetected, savedPublic)
     }
 
+    /**
+     * Normaliza prefijos binarios del SDK de Zebra:
+     * 0x1E (RS) -> '^', 0x1F (US) -> ',', 0x10 (DLE) -> '~'
+     */
+    private fun normalizeZplControls(data: ByteArray): String {
+        val sb = StringBuilder(data.size)
+        for (b in data) {
+            when (val v = b.toInt() and 0xFF) {
+                0x1E -> sb.append('^')
+                0x1F -> sb.append(',')
+                0x10 -> sb.append('~')
+                else -> sb.append(v.toChar())
+            }
+        }
+        return sb.toString()
+    }
+
     private fun extractZplBlock(data: ByteArray): String? {
-        val text = String(data, Charsets.ISO_8859_1)
-        val start = text.indexOf("^XA")
-        val end = text.lastIndexOf("^XZ")
+        val text = normalizeZplControls(data)
+        val start = text.indexOf("^XA", ignoreCase = true)
+        val end = text.lastIndexOf("^XZ", ignoreCase = true)
         if (start != -1 && end != -1 && end > start) {
             return text.substring(start, end + 3)
         }
         return null
+    }
+
+    /**
+     * Decodifica imagenes ^GFA (ASCII-Hex + compresion RLE ZPL) 100% offline.
+     */
+    private fun extractZplGfaBitmaps(zplText: String): List<Bitmap> {
+        val bitmaps = mutableListOf<Bitmap>()
+        val regex = Regex("\\^GF([AB])?\\s*,?\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,([^\\^~]*)", RegexOption.IGNORE_CASE)
+        for (match in regex.findAll(zplText)) {
+            val type = match.groupValues[1].uppercase(Locale.US)
+            if (type.isNotEmpty() && type != "A") continue
+
+            val totalBytes = match.groupValues[3].toIntOrNull() ?: continue
+            val bytesPerRow = match.groupValues[4].toIntOrNull() ?: continue
+            val graphicData = match.groupValues[5]
+
+            if (bytesPerRow <= 0 || totalBytes <= 0 || totalBytes < bytesPerRow) continue
+            val bmp = decodeZplGfaBitmap(totalBytes, bytesPerRow, graphicData)
+            if (bmp != null) {
+                bitmaps.add(bmp)
+            }
+        }
+        return bitmaps
+    }
+
+    private fun decodeZplGfaBitmap(totalBytes: Int, bytesPerRow: Int, data: String): Bitmap? {
+        val height = totalBytes / bytesPerRow
+        val widthPx = bytesPerRow * 8
+        if (widthPx <= 0 || height <= 0 || widthPx > 4096 || height > 8192) return null
+
+        val rowNibbles = bytesPerRow * 2
+        val totalNibbles = height * rowNibbles
+        val nibbles = ByteArray(totalNibbles)
+        var pos = 0
+        var repeatCount = 0
+
+        for (ch in data) {
+            if (pos >= totalNibbles) break
+            when {
+                ch in 'G'..'Y' -> repeatCount += (ch - 'G' + 1)
+                ch in 'g'..'z' -> repeatCount += (ch - 'g' + 1) * 20
+                ch in '0'..'9' || ch in 'A'..'F' || ch in 'a'..'f' -> {
+                    val v = when {
+                        ch in '0'..'9' -> ch - '0'
+                        ch in 'A'..'F' -> ch - 'A' + 10
+                        else -> ch - 'a' + 10
+                    }.toByte()
+                    val reps = if (repeatCount > 0) repeatCount else 1
+                    repeatCount = 0
+                    val end = min(totalNibbles, pos + reps)
+                    while (pos < end) {
+                        nibbles[pos++] = v
+                    }
+                }
+                ch == ',' -> {
+                    repeatCount = 0
+                    val rem = rowNibbles - (pos % rowNibbles)
+                    val end = min(totalNibbles, pos + rem)
+                    while (pos < end) {
+                        nibbles[pos++] = 0
+                    }
+                }
+                ch == '!' -> {
+                    repeatCount = 0
+                    val rem = rowNibbles - (pos % rowNibbles)
+                    val end = min(totalNibbles, pos + rem)
+                    while (pos < end) {
+                        nibbles[pos++] = 15
+                    }
+                }
+                ch == ':' -> {
+                    repeatCount = 0
+                    val rowStart = pos - (pos % rowNibbles)
+                    if (rowStart >= rowNibbles) {
+                        val end = min(totalNibbles, pos + rowNibbles)
+                        while (pos < end) {
+                            nibbles[pos] = nibbles[pos - rowNibbles]
+                            pos++
+                        }
+                    }
+                }
+            }
+        }
+
+        val pixels = IntArray(widthPx * height)
+        var pxIdx = 0
+        for (i in 0 until totalNibbles) {
+            val n = nibbles[i].toInt() and 0x0F
+            pixels[pxIdx++] = if ((n and 8) != 0) Color.BLACK else Color.WHITE
+            pixels[pxIdx++] = if ((n and 4) != 0) Color.BLACK else Color.WHITE
+            pixels[pxIdx++] = if ((n and 2) != 0) Color.BLACK else Color.WHITE
+            pixels[pxIdx++] = if ((n and 1) != 0) Color.BLACK else Color.WHITE
+        }
+
+        val bmp = Bitmap.createBitmap(widthPx, height, Bitmap.Config.ARGB_8888)
+        bmp.setPixels(pixels, 0, widthPx, 0, 0, widthPx, height)
+        return bmp
+    }
+
+    private fun writeLabelBitmapsToPdf(bitmaps: List<Bitmap>, outputFile: File, letterFormat: Boolean) {
+        val pdfDocument = PdfDocument()
+        val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+
+        bitmaps.forEachIndexed { index, bitmap ->
+            if (letterFormat) {
+                // Hoja Carta: 612 x 792 pt. Etiqueta centrada a tamano real (~10x10 cm)
+                val pageW = 612
+                val pageH = 792
+                val margin = 36
+                val maxW = (pageW - margin * 2).toFloat()
+                val maxH = (pageH - margin * 2).toFloat()
+
+                val physicalW = bitmap.width * (72f / 203f)
+                val baseW = if (physicalW in 180f..360f) max(physicalW, 284f) else min(340f, maxW)
+                val scale = min(baseW / bitmap.width.toFloat(), maxH / bitmap.height.toFloat())
+                val destW = (bitmap.width * scale).toInt()
+                val destH = (bitmap.height * scale).toInt()
+                val destLeft = (pageW - destW) / 2
+                val destTop = margin
+
+                val pageInfo = PdfDocument.PageInfo.Builder(pageW, pageH, index + 1).create()
+                val page = pdfDocument.startPage(pageInfo)
+                page.canvas.drawColor(Color.WHITE)
+                val dstRect = Rect(destLeft, destTop, destLeft + destW, destTop + destH)
+                page.canvas.drawBitmap(bitmap, null, dstRect, paint)
+                pdfDocument.finishPage(page)
+            } else {
+                // Pagina exacta del tamano de la etiqueta (203 dpi -> puntos PDF)
+                val pageW = max(144, (bitmap.width * (72f / 203f)).toInt())
+                val pageH = max(144, (bitmap.height * (72f / 203f)).toInt())
+                val pageInfo = PdfDocument.PageInfo.Builder(pageW, pageH, index + 1).create()
+                val page = pdfDocument.startPage(pageInfo)
+                page.canvas.drawColor(Color.WHITE)
+                page.canvas.drawBitmap(bitmap, null, Rect(0, 0, pageW, pageH), paint)
+                pdfDocument.finishPage(page)
+            }
+        }
+
+        FileOutputStream(outputFile).use { fos ->
+            pdfDocument.writeTo(fos)
+        }
+        pdfDocument.close()
     }
 
     private fun detectZplInches(zplText: String): Pair<String, String> {
