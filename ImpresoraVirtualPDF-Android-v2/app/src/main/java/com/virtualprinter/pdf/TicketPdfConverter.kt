@@ -15,6 +15,8 @@ import android.provider.MediaStore
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.nio.charset.Charset
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -51,10 +53,13 @@ object TicketPdfConverter {
 
         val pdfFile = File(dir, "ticket_$ts.pdf")
         val formatDetected: String
+        val zplBlock = extractZplBlock(rawData)
 
         if (isPdfData(rawData)) {
             FileOutputStream(pdfFile).use { it.write(rawData) }
             formatDetected = "PDF directo"
+        } else if (zplBlock != null && convertZplViaLabelary(zplBlock, pdfFile)) {
+            formatDetected = "Etiqueta ZPL a PDF"
         } else {
             val rasterBitmap = extractGsV0Bitmaps(rawData)
             val escStarBitmap = if (rasterBitmap == null) extractEscStarBitmaps(rawData) else null
@@ -68,8 +73,8 @@ object TicketPdfConverter {
                 formatDetected = "Imagen ESC/POS (ESC *)"
             } else {
                 val rawText = decodeEscPosText(rawData)
-                formatDetected = if (rawText.contains("^XA") && rawText.contains("^XZ")) {
-                    "Etiqueta ZPL (texto crudo)"
+                formatDetected = if (zplBlock != null) {
+                    "Etiqueta ZPL (sin conexion)"
                 } else {
                     "Texto ESC/POS"
                 }
@@ -88,17 +93,52 @@ object TicketPdfConverter {
         return ConversionResult(pdfFile, formatDetected, savedPublic)
     }
 
-    private fun isPdfData(data: ByteArray): Boolean {
-        return data.size >= 4 &&
-            data[0] == 0x25.toByte() && // %
-            data[1] == 0x50.toByte() && // P
-            data[2] == 0x44.toByte() && // D
-            data[3] == 0x46.toByte()    // F
+    private fun extractZplBlock(data: ByteArray): ByteArray? {
+        val text = String(data, Charsets.ISO_8859_1)
+        val start = text.indexOf("^XA")
+        val end = text.lastIndexOf("^XZ")
+        if (start != -1 && end != -1 && end > start) {
+            return text.substring(start, end + 3).toByteArray(Charsets.UTF_8)
+        }
+        return null
     }
 
-    /**
-     * Decodifica imagenes raster ESC/POS: GS v 0 m xL xH yL yH d1...dk
-     */
+    private fun convertZplViaLabelary(zplData: ByteArray, outputFile: File): Boolean {
+        return try {
+            val url = URL("https://api.labelary.com/v1/printers/8dpmm/labels/4x6/0/")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                connectTimeout = 8000
+                readTimeout = 12000
+                setRequestProperty("Accept", "application/pdf")
+                setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+            }
+            conn.outputStream.use { it.write(zplData) }
+            if (conn.responseCode == 200) {
+                val bytes = conn.inputStream.use { it.readBytes() }
+                conn.disconnect()
+                if (isPdfData(bytes)) {
+                    FileOutputStream(outputFile).use { it.write(bytes) }
+                    return true
+                }
+            } else {
+                conn.disconnect()
+            }
+            false
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun isPdfData(data: ByteArray): Boolean {
+        return data.size >= 4 &&
+            data[0] == 0x25.toByte() &&
+            data[1] == 0x50.toByte() &&
+            data[2] == 0x44.toByte() &&
+            data[3] == 0x46.toByte()
+    }
+
     private fun extractGsV0Bitmaps(data: ByteArray): Bitmap? {
         val blocks = mutableListOf<Bitmap>()
         var i = 0
@@ -148,9 +188,6 @@ object TicketPdfConverter {
         return stitchBitmapsVertically(blocks)
     }
 
-    /**
-     * Decodifica imagenes por bandas ESC * m nL nH d1...dk (modos 0, 1, 32, 33)
-     */
     private fun extractEscStarBitmaps(data: ByteArray): Bitmap? {
         val stripes = mutableListOf<Bitmap>()
         var i = 0
@@ -225,28 +262,28 @@ object TicketPdfConverter {
         while (i < n) {
             val b = data[i].toInt() and 0xFF
             when (b) {
-                0x1B -> { // ESC
+                0x1B -> {
                     if (i + 1 < n) {
                         val cmd = data[i + 1].toInt() and 0xFF
                         i += when (cmd) {
-                            0x40 -> 2 // ESC @ init
+                            0x40 -> 2
                             0x21, 0x2D, 0x33, 0x45, 0x47, 0x4D, 0x52, 0x61, 0x64, 0x74 -> 3
-                            0x70 -> 5 // cash drawer
+                            0x70 -> 5
                             else -> 2
                         }
                     } else {
                         i++
                     }
                 }
-                0x1D -> { // GS
+                0x1D -> {
                     if (i + 1 < n) {
                         val cmd = data[i + 1].toInt() and 0xFF
                         i += when (cmd) {
                             0x21, 0x42, 0x48, 0x66, 0x68, 0x77 -> 3
-                            0x56 -> { // cut paper
+                            0x56 -> {
                                 if (i + 2 < n && ((data[i + 2].toInt() and 0xFF) == 65 || (data[i + 2].toInt() and 0xFF) == 66)) 4 else 3
                             }
-                            0x6B -> { // GS k barcode: skip safely
+                            0x6B -> {
                                 if (i + 3 < n) {
                                     val m = data[i + 2].toInt() and 0xFF
                                     if (m >= 65) {
@@ -330,7 +367,6 @@ object TicketPdfConverter {
         val paint = Paint(Paint.FILTER_BITMAP_FLAG)
 
         if (letterFormat) {
-            // Hoja Carta: 612 x 792 pt (8.5 x 11 pulgadas a 72 DPI)
             val pageW = 612
             val pageH = 792
             val marginX = 48
@@ -364,7 +400,6 @@ object TicketPdfConverter {
                 pdfDocument.finishPage(page)
             }
         } else {
-            // Tamano ticket 80mm (~226 pt de ancho) en una sola hoja continua
             val pageW = 226
             val scale = pageW.toFloat() / bitmap.width.toFloat()
             val pageH = max(160, (bitmap.height * scale).toInt())
